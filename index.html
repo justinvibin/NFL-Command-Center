@@ -110,6 +110,22 @@
     html.light .hover\:bg-rose-950\/25:hover { background-color: rgb(254 205 211 / 0.7); }
     html.light .hover\:bg-rose-950\/60:hover,
     html.light .hover\:bg-rose-950\/70:hover { background-color: rgb(254 205 211 / 0.8); }
+    /* Floating table headers (Player Stats, Game Odds): pin just under the sticky site header.
+       --site-header-h is kept in sync with the real header height by syncStickyHeaderOffset(). */
+    .sticky-thead th {
+      position: sticky;
+      top: var(--site-header-h, 0px);
+      z-index: 20;
+      background-color: rgb(var(--c-slate-950));
+      box-shadow: inset 0 -1px 0 rgb(var(--c-slate-800));
+    }
+    /* Player Stats: column labels pin below the site header AND the sticky position-tabs bar */
+    .sticky-thead.sticky-thead-lb th {
+      top: calc(var(--site-header-h, 0px) + var(--lb-controls-h, 0px));
+    }
+    .sticky-thead th.th-tint-emerald {
+      background-image: linear-gradient(rgba(16, 185, 129, 0.05), rgba(16, 185, 129, 0.05));
+    }
     /* Theme toggle icon: sun shown in dark mode (click for light), moon shown in light mode */
     html.light .theme-icon-sun { display: none; }
     html:not(.light) .theme-icon-moon { display: none; }
@@ -627,6 +643,7 @@
       selectedGameSummary: null,     // Detailed ESPN boxscore JSON
       isLoadingSummary: false,
       statCategoryMode: 'offense',   // 'offense' | 'all'
+      boxScoreLayout: 'position',    // 'position' (one row per player, grouped QB/RB/WR/TE/K) | 'stat' (one table per stat category)
       teamViewFilter: 'both',        // 'both' | 'away' | 'home'
       playerSearchQuery: ''          // Filter inside boxscore panel
     };
@@ -646,6 +663,17 @@
     // =========================================================================
     window.addEventListener('DOMContentLoaded', () => {
       applyTheme(document.documentElement.classList.contains('light') ? 'light' : 'dark');
+      syncStickyHeaderOffset();
+      window.addEventListener('resize', syncStickyHeaderOffset);
+      const siteHeader = document.querySelector('body > header');
+      if (siteHeader && 'ResizeObserver' in window) new ResizeObserver(syncStickyHeaderOffset).observe(siteHeader);
+
+      const refitFloatingTables = () => requestAnimationFrame(updateFloatingTableFit);
+      window.addEventListener('resize', refitFloatingTables);
+      ['liveStatsViewContainer', 'gameOddsViewContainer'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el && 'MutationObserver' in window) new MutationObserver(refitFloatingTables).observe(el, { childList: true });
+      });
       loadPersistedDkSalaries();
       renderSkeletonCards();
       fetchScoreboard(true);
@@ -765,6 +793,30 @@
       closePlayerStatsPanel();
       renderSkeletonCards();
       fetchScoreboard(true);
+    }
+
+    // Floating table headers sit just under the sticky site header, whose height changes when it wraps
+    function syncStickyHeaderOffset() {
+      const hdr = document.querySelector('body > header');
+      if (hdr) document.documentElement.style.setProperty('--site-header-h', `${hdr.offsetHeight}px`);
+    }
+
+    // A floating header can't coexist with a sideways-scrolling wrapper, so wrappers only get
+    // overflow-x-auto when their table genuinely doesn't fit (narrow windows / long names).
+    function updateFloatingTableFit() {
+      document.querySelectorAll('.float-table-wrap').forEach(w => {
+        w.classList.remove('overflow-x-auto');
+        if (w.scrollWidth > w.clientWidth + 1) w.classList.add('overflow-x-auto');
+      });
+      syncLeaderboardControlsHeight();
+    }
+
+    function syncLeaderboardControlsHeight() {
+      const el = document.getElementById('lbStickyControls');
+      // Only counts toward the stack while it is actually pinned (laptop-size windows and up)
+      const pinned = el && el.offsetParent && getComputedStyle(el).position === 'sticky';
+      const h = pinned ? el.offsetHeight : 0;
+      document.documentElement.style.setProperty('--lb-controls-h', `${h}px`);
     }
 
     // Light / dark theme (palette lives in CSS variables; this just flips the class and remembers it)
@@ -1601,6 +1653,11 @@
       renderPlayerStatsPanel();
     }
 
+    function setBoxScoreLayout(mode) {
+      state.boxScoreLayout = mode === 'stat' ? 'stat' : 'position';
+      renderPlayerStatsPanel();
+    }
+
     function setTeamViewFilter(filter) {
       state.teamViewFilter = filter;
       renderPlayerStatsPanel();
@@ -1740,6 +1797,16 @@
                 </button>
               </div>
 
+              <!-- Box Score Layout: one row per player (by position) vs one table per stat -->
+              <div class="inline-flex items-center bg-slate-900 p-1 rounded-xl border border-slate-800">
+                <button type="button" onclick="setBoxScoreLayout('position')" class="px-3 py-1 rounded-lg text-xs font-semibold transition ${state.boxScoreLayout === 'position' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}">
+                  By Position
+                </button>
+                <button type="button" onclick="setBoxScoreLayout('stat')" class="px-3 py-1 rounded-lg text-xs font-semibold transition ${state.boxScoreLayout === 'stat' ? 'bg-sky-600 text-white' : 'text-slate-400 hover:text-white'}">
+                  By Stat
+                </button>
+              </div>
+
               <!-- Team View Selector -->
               <div class="inline-flex items-center bg-slate-900 p-1 rounded-xl border border-slate-800">
                 <button type="button" onclick="setTeamViewFilter('both')" class="px-2.5 py-1 rounded-lg text-xs font-semibold transition ${state.teamViewFilter === 'both' ? 'bg-slate-700 text-white' : 'text-slate-400 hover:text-white'}">
@@ -1811,11 +1878,329 @@
 
       const gridColsClass = columnsToRender.length === 2 ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1';
 
+      // Live refreshes rebuild the panel; remember where the person was scrolled so it doesn't jump to the top
+      const prevBody = document.getElementById('playerStatsBody');
+      const prevScrollTop = prevBody ? prevBody.scrollTop : 0;
+      const prevScrollLeft = prevBody ? prevBody.scrollLeft : 0;
+
+      const columnsHtml = columnsToRender.map(({ block, teamMeta }) => {
+        if (state.boxScoreLayout === 'stat') {
+          return renderTeamBoxScoreColumn(block, teamMeta, twoPtData);
+        }
+        const otherMeta = teamMeta.id === game.away.id ? game.home : game.away;
+        return renderTeamPositionColumn(block, teamMeta, twoPtData, otherMeta);
+      }).join('');
+
       panel.innerHTML = `
         ${headerHtml}
-        <div class="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5">
-          <div class="grid ${gridColsClass} items-start gap-5">
-            ${columnsToRender.map(({ block, teamMeta }) => renderTeamBoxScoreColumn(block, teamMeta, twoPtData)).join('')}
+        <div id="playerStatsBody" class="flex-1 min-h-0 overflow-y-auto">
+          <!-- Padding lives on this inner wrapper so floating table headers pin flush with the top of the scroll area -->
+          <div class="p-4 sm:p-5">
+            <div class="grid ${gridColsClass} items-start gap-5">
+              ${columnsHtml}
+            </div>
+          </div>
+        </div>
+      `;
+
+      const newBody = document.getElementById('playerStatsBody');
+      if (newBody && (prevScrollTop || prevScrollLeft)) {
+        newBody.scrollTop = prevScrollTop;
+        newBody.scrollLeft = prevScrollLeft;
+      }
+    }
+
+    // =========================================================================
+    // POSITION-GROUPED BOX SCORE: one row per player, all production + one total FPTS
+    // =========================================================================
+    const BOX_POSITION_GROUPS = [
+      { key: 'QB',    label: 'QBs',           always: ['passing', 'rushing'] },
+      { key: 'RB',    label: 'RBs',           always: ['rushing', 'receiving'] },
+      { key: 'WR',    label: 'WRs',           always: ['receiving'] },
+      { key: 'TE',    label: 'TEs',           always: ['receiving'] },
+      { key: 'K',     label: 'Kickers',       always: ['kicking'] },
+      { key: 'OTHER', label: 'Other Players', always: [] }
+    ];
+
+    // Sticky column headers: opaque background so rows never show through, and a bottom rule drawn
+    // as a shadow (borders don't travel with sticky cells in collapsed tables)
+    const STICKY_RULE_STYLE = 'box-shadow: inset 0 -1px 0 rgb(var(--c-slate-800));';
+    const STICKY_FPTS_BG_STYLE = 'background-image: linear-gradient(rgba(16,185,129,0.06), rgba(16,185,129,0.06));';
+
+    function getTeamLocationLabel(teamMeta, otherMeta) {
+      const locOf = (t) => {
+        const full = String(t?.displayName || '').trim();
+        const short = String(t?.shortDisplayName || '').trim();
+        if (full && short && full.toLowerCase().endsWith(short.toLowerCase())) {
+          const loc = full.slice(0, full.length - short.length).trim();
+          if (loc) return loc;
+        }
+        return '';
+      };
+      const loc = locOf(teamMeta);
+      const otherLoc = locOf(otherMeta);
+      // Same city on both sides (Giants/Jets, Rams/Chargers): use the team name so the sections stay distinct
+      if (!loc || (otherLoc && otherLoc.toLowerCase() === loc.toLowerCase())) {
+        return String(teamMeta?.shortDisplayName || teamMeta?.abbreviation || teamMeta?.displayName || 'Team');
+      }
+      return loc;
+    }
+
+    function buildTeamPlayerRows(teamBlock, teamMeta, twoPtData) {
+      const leaderPosById = {};
+      (state.selectedGameSummary?.leaders || []).forEach(teamLdr => {
+        (teamLdr.leaders || []).forEach(cat => {
+          (cat.leaders || []).forEach(entry => {
+            const a = entry.athlete;
+            if (a?.id && a?.position?.abbreviation) leaderPosById[String(a.id)] = a.position.abbreviation;
+          });
+        });
+      });
+
+      const MERGE_CATS = new Set(['passing', 'rushing', 'receiving', 'fumbles', 'kicking', 'puntreturns', 'kickreturns']);
+      const players = new Map();
+
+      (teamBlock.statistics || []).forEach(cat => {
+        const catKey = String(cat.name || '').toLowerCase();
+        if (!MERGE_CATS.has(catKey)) return;
+        const labels = cat.labels || [];
+
+        (cat.athletes || []).forEach(item => {
+          const ath = item.athlete || {};
+          const vals = item.stats || [];
+          const statsMap = {};
+          labels.forEach((lbl, idx) => {
+            statsMap[String(lbl).toUpperCase().trim()] = vals[idx] ?? '0';
+          });
+          const num = (k) => parseFloat(String(statsMap[k] || '0').replace(/,/g, '')) || 0;
+
+          const id = ath.id ? String(ath.id) : `${teamMeta.id}-${ath.shortName || ath.displayName}`;
+          let p = players.get(id);
+          if (!p) {
+            p = {
+              id, ath,
+              name: ath.shortName || ath.displayName || 'Unknown',
+              fullName: ath.displayName || ath.shortName || 'Unknown',
+              pos: resolvePlayerPosition(ath, teamMeta.id, leaderPosById),
+              cats: new Set(),
+              passComp: 0, passAtt: 0, passYds: 0, passTd: 0, passInt: 0,
+              rushCar: 0, rushYds: 0, rushTd: 0,
+              recTgt: 0, rec: 0, recYds: 0, recTd: 0,
+              fumLost: 0, retTd: 0,
+              fgMade: 0, fgAtt: 0, xpMade: 0, xpAtt: 0,
+              twoPt: 0, fpts: 0, bonuses: []
+            };
+            players.set(id, p);
+          }
+          if (!p.pos) p.pos = resolvePlayerPosition(ath, teamMeta.id, leaderPosById);
+          p.cats.add(catKey);
+
+          if (catKey === 'passing') {
+            const cAtt = String(statsMap['C/ATT'] || '0/0').split('/');
+            p.passComp += parseInt(cAtt[0], 10) || 0;
+            p.passAtt += parseInt(cAtt[1], 10) || 0;
+            p.passYds += num('YDS');
+            p.passTd += num('TD');
+            p.passInt += num('INT');
+          } else if (catKey === 'rushing') {
+            p.rushCar += num('CAR');
+            p.rushYds += num('YDS');
+            p.rushTd += num('TD');
+          } else if (catKey === 'receiving') {
+            p.recTgt += num('TGTS') || num('TAR') || num('TARGETS');
+            p.rec += num('REC');
+            p.recYds += num('YDS');
+            p.recTd += num('TD');
+          } else if (catKey === 'fumbles') {
+            p.fumLost += num('LOST');
+          } else if (catKey === 'puntreturns' || catKey === 'kickreturns') {
+            p.retTd += num('TD');
+          } else if (catKey === 'kicking') {
+            const fg = String(statsMap['FG'] || '0/0').split('/');
+            const xp = String(statsMap['XP'] || '0/0').split('/');
+            p.fgMade += parseInt(fg[0], 10) || 0;
+            p.fgAtt += parseInt(fg[1], 10) || 0;
+            p.xpMade += parseInt(xp[0], 10) || 0;
+            p.xpAtt += parseInt(xp[1], 10) || 0;
+          }
+
+          // Same per-category scoring the old tables used, so every total is the sum of what used to be shown separately
+          p.fpts += calculateFantasyPoints(catKey, statsMap, 0);
+          p.bonuses.push(...getDkBonusLabels(catKey, statsMap));
+
+          const box2Pt = parseInt(statsMap['2PT'] || statsMap['2PC'] || '0', 10) || 0;
+          p.twoPt = Math.max(p.twoPt, box2Pt, lookupPlayerTwoPtCount(ath, twoPtData));
+        });
+      });
+
+      return Array.from(players.values()).map(p => {
+        p.fpts += p.twoPt * 2;   // credited once per player
+        if (!p.pos) {
+          if (p.passAtt > 0) p.pos = 'QB';
+          else if (p.fgAtt > 0 || p.xpAtt > 0) p.pos = 'K';
+          else if (p.rushCar >= p.recTgt && p.rushCar > 0) p.pos = 'RB';
+          else if (p.recTgt > 0 || p.rec > 0) p.pos = 'WR';
+        }
+        p.group = ['QB', 'RB', 'WR', 'TE', 'K'].includes(p.pos) ? p.pos : 'OTHER';
+        p.hasCore = p.passAtt > 0 || p.rushCar > 0 || p.recTgt > 0 || p.rec > 0 || p.fgAtt > 0 || p.xpAtt > 0;
+        return p;
+      });
+    }
+
+    function renderPositionGroupTable(group, rows, teamMeta, city) {
+      const has = (fn) => rows.some(fn);
+      const showPass = group.always.includes('passing') || has(p => p.passAtt > 0 || p.passYds !== 0 || p.passTd > 0);
+      const showRush = group.always.includes('rushing') || has(p => p.rushCar > 0 || p.rushYds !== 0 || p.rushTd > 0);
+      const showRec = group.always.includes('receiving') || has(p => p.recTgt > 0 || p.rec > 0 || p.recYds !== 0 || p.recTd > 0);
+      const showKick = group.always.includes('kicking') || has(p => p.fgAtt > 0 || p.xpAtt > 0);
+
+      const fmt = (n) => (Number.isInteger(n) ? String(n) : n.toFixed(1));
+      const colGroups = [];
+      if (showPass) {
+        colGroups.push({ label: 'Passing', cols: [
+          { h: 'C/ATT', get: p => p.cats.has('passing') ? `${p.passComp}/${p.passAtt}` : '-' },
+          { h: 'YDS', get: p => p.cats.has('passing') ? fmt(p.passYds) : '-' },
+          { h: 'TD', get: p => p.cats.has('passing') ? fmt(p.passTd) : '-' },
+          { h: 'INT', get: p => p.cats.has('passing') ? fmt(p.passInt) : '-' }
+        ] });
+      }
+      if (showRush) {
+        colGroups.push({ label: 'Rushing', cols: [
+          { h: 'CAR', get: p => p.cats.has('rushing') ? fmt(p.rushCar) : '-' },
+          { h: 'YDS', get: p => p.cats.has('rushing') ? fmt(p.rushYds) : '-' },
+          { h: 'TD', get: p => p.cats.has('rushing') ? fmt(p.rushTd) : '-' }
+        ] });
+      }
+      if (showRec) {
+        colGroups.push({ label: 'Receiving', cols: [
+          { h: 'TGT', get: p => p.cats.has('receiving') ? fmt(p.recTgt) : '-' },
+          { h: 'REC', get: p => p.cats.has('receiving') ? fmt(p.rec) : '-' },
+          { h: 'YDS', get: p => p.cats.has('receiving') ? fmt(p.recYds) : '-' },
+          { h: 'TD', get: p => p.cats.has('receiving') ? fmt(p.recTd) : '-' }
+        ] });
+      }
+      if (showKick) {
+        colGroups.push({ label: 'Kicking', cols: [
+          { h: 'FG', get: p => p.cats.has('kicking') ? `${p.fgMade}/${p.fgAtt}` : '-' },
+          { h: 'XP', get: p => p.cats.has('kicking') ? `${p.xpMade}/${p.xpAtt}` : '-' }
+        ] });
+      }
+      // Extra point sources only appear when someone in this section actually has them,
+      // so every number inside FPTS can be traced to a visible column
+      const miscCols = [];
+      if (has(p => p.fumLost > 0)) miscCols.push({ h: 'FL', get: p => p.fumLost > 0 ? fmt(p.fumLost) : '-' });
+      if (has(p => p.retTd > 0)) miscCols.push({ h: 'RET TD', get: p => p.retTd > 0 ? fmt(p.retTd) : '-' });
+      if (has(p => p.twoPt > 0)) miscCols.push({ h: '2PT', get: p => p.twoPt > 0 ? fmt(p.twoPt) : '-' });
+      if (miscCols.length > 0) colGroups.push({ label: 'Misc', cols: miscCols });
+
+      const groupTh = 'sticky z-10 bg-slate-950 px-1.5 py-0 text-center text-[10px] font-bold uppercase tracking-wider text-slate-500 whitespace-nowrap leading-none border-l border-slate-800/70';
+      const colTh = 'sticky z-10 bg-slate-950 px-1.5 py-0 text-right text-[10px] font-bold uppercase tracking-wider text-slate-400 whitespace-nowrap leading-none';
+
+      const headerRow1 = `
+        <tr>
+          <th class="sticky z-10 bg-slate-950 py-0 pl-2.5 pr-3 text-left text-xs font-extrabold tracking-wide text-sky-400 whitespace-nowrap leading-none" style="top:0;height:24px;">${escapeHtml(city)} ${escapeHtml(group.label)}</th>
+          ${colGroups.map(g => `<th colspan="${g.cols.length}" class="${groupTh}" style="top:0;height:24px;${STICKY_RULE_STYLE}">${escapeHtml(g.label)}</th>`).join('')}
+          <th class="sticky z-10 bg-slate-950" style="top:0;height:24px;${STICKY_FPTS_BG_STYLE}"></th>
+        </tr>`;
+      const headerRow2 = `
+        <tr>
+          <th class="sticky z-10 bg-slate-950 py-0 pl-2.5 pr-3 text-left text-[10px] font-bold uppercase tracking-wider text-slate-400 leading-none" style="top:24px;height:24px;${STICKY_RULE_STYLE}">Player</th>
+          ${colGroups.map(g => g.cols.map((c, i) => `<th class="${colTh} ${i === 0 ? 'border-l border-slate-800/70' : ''}" style="top:24px;height:24px;${STICKY_RULE_STYLE}">${escapeHtml(c.h)}</th>`).join('')).join('')}
+          <th class="sticky z-10 bg-slate-950 py-0 pl-2.5 pr-3 text-right text-[10px] font-extrabold uppercase tracking-wider text-emerald-400 leading-none" style="top:24px;height:24px;${STICKY_RULE_STYLE}${STICKY_FPTS_BG_STYLE}">FPTS</th>
+        </tr>`;
+
+      const bodyHtml = rows.map(p => {
+        const dkSal = state.scoringFormat === 'dk'
+          ? lookupPlayerDkSalary({
+              name: p.name,
+              fullName: p.fullName,
+              teamAbbr: teamMeta.abbreviation || '',
+              pos: p.pos
+            })
+          : 0;
+        return `
+          <tr class="border-b border-slate-800/60 hover:bg-slate-800/40 transition-colors">
+            <td class="py-2 pr-3 pl-2.5 text-left whitespace-nowrap">
+              <div class="flex items-center gap-1.5">
+                <span class="font-semibold text-slate-100 text-xs">${escapeHtml(p.name)}</span>
+                ${group.key === 'OTHER' && p.pos ? `<span class="text-[10px] font-mono text-slate-500">${escapeHtml(p.pos)}</span>` : ''}
+                ${dkSal > 0 ? `<span class="px-1.5 py-0.2 rounded text-[10px] font-mono font-semibold bg-sky-500/15 text-sky-300 border border-sky-500/30 tabular-nums">$${dkSal.toLocaleString()}</span>` : ''}
+                ${buildDkBonusBadgesHtml(p.bonuses)}
+              </div>
+            </td>
+            ${colGroups.map(g => g.cols.map((c, i) => {
+              const v = String(c.get(p));
+              return `<td class="py-2 px-1.5 text-right font-mono text-xs ${v === '-' ? 'text-slate-600' : 'text-slate-300'} tabular-nums ${i === 0 ? 'border-l border-slate-800/70' : ''}">${escapeHtml(v)}</td>`;
+            }).join('')).join('')}
+            <td class="py-2 pl-2.5 pr-3 text-right font-mono text-sm font-extrabold tabular-nums text-emerald-400 bg-emerald-500/5">${p.fpts.toFixed(1)}</td>
+          </tr>
+        `;
+      }).join('');
+
+      return `
+        <div class="p-3">
+          <table class="w-full border-collapse">
+            <thead>
+              ${headerRow1}
+              ${headerRow2}
+            </thead>
+            <tbody>
+              ${bodyHtml}
+            </tbody>
+          </table>
+        </div>
+      `;
+    }
+
+    function renderTeamPositionColumn(teamBlock, teamMeta, twoPtData, otherMeta) {
+      const query = state.playerSearchQuery.trim().toLowerCase();
+      const visible = buildTeamPlayerRows(teamBlock, teamMeta, twoPtData).filter(p => {
+        if (!(p.hasCore || p.fpts !== 0)) return false;
+        if (query) {
+          const nm = `${p.fullName} ${p.name}`.toLowerCase();
+          if (!nm.includes(query)) return false;
+        }
+        return true;
+      });
+
+      const city = getTeamLocationLabel(teamMeta, otherMeta);
+      const sectionsHtml = BOX_POSITION_GROUPS.map(group => {
+        const rows = visible
+          .filter(p => p.group === group.key)
+          .sort((a, b) => (b.fpts - a.fpts) || a.name.localeCompare(b.name));
+        return rows.length > 0 ? renderPositionGroupTable(group, rows, teamMeta, city) : '';
+      }).join('');
+
+      // "All Stats" mode keeps the defensive / punting / etc. tables underneath
+      let extraHtml = '';
+      if (state.statCategoryMode === 'all') {
+        const credited2PtPlayers = new Set();
+        extraHtml = (teamBlock.statistics || [])
+          .filter(cat => !OFFENSIVE_CATEGORIES.has(String(cat.name || '').toLowerCase()))
+          .map(cat => renderStatCategoryTable(cat, twoPtData, credited2PtPlayers, teamMeta))
+          .filter(Boolean)
+          .join('');
+      }
+
+      const emptyMsg = query
+        ? `No players match "${escapeHtml(state.playerSearchQuery)}".`
+        : `No ${state.statCategoryMode === 'offense' ? 'offensive ' : ''}player statistics recorded yet for ${escapeHtml(teamMeta.displayName)}.`;
+
+      return `
+        <div class="bg-slate-950/60 border border-slate-800/90 rounded-2xl">
+          <!-- Team Subheader -->
+          <div class="px-4 py-3 bg-slate-950 border-b border-slate-800 rounded-t-2xl flex items-center justify-between">
+            <div class="flex items-center gap-2.5">
+              <img src="${escapeHtml(teamMeta.logo)}" alt="${escapeHtml(teamMeta.abbreviation)}" class="w-6 h-6 object-contain" />
+              <span class="font-bold text-sm text-white">${escapeHtml(teamMeta.displayName)}</span>
+            </div>
+            <span class="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+              ${state.scoringFormat.toUpperCase()} Scoring
+            </span>
+          </div>
+
+          <div class="divide-y divide-slate-800/80">
+            ${(sectionsHtml + extraHtml) || `<div class="p-6 text-center text-xs text-slate-500">${emptyMsg}</div>`}
           </div>
         </div>
       `;
@@ -1982,13 +2367,13 @@
               ${escapeHtml(catTitle)}
             </h4>
           </div>
-          <div class="overflow-x-auto">
+          <div>
             <table class="w-full border-collapse">
               <thead>
-                <tr class="text-[10px] font-bold uppercase tracking-wider text-slate-400 border-b border-slate-800">
-                  <th class="py-1.5 pr-3 pl-2.5 text-left">Player</th>
-                  ${displayColumns.map(col => `<th class="py-1.5 px-2 text-right">${escapeHtml(col.header)}</th>`).join('')}
-                  ${showFpts ? `<th class="py-1.5 pl-2.5 pr-3 text-right text-emerald-400 bg-emerald-500/5">FPTS</th>` : ''}
+                <tr class="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                  <th class="sticky top-0 z-10 bg-slate-950 py-1.5 pr-3 pl-2.5 text-left" style="${STICKY_RULE_STYLE}">Player</th>
+                  ${displayColumns.map(col => `<th class="sticky top-0 z-10 bg-slate-950 py-1.5 px-2 text-right" style="${STICKY_RULE_STYLE}">${escapeHtml(col.header)}</th>`).join('')}
+                  ${showFpts ? `<th class="sticky top-0 z-10 bg-slate-950 py-1.5 pl-2.5 pr-3 text-right text-emerald-400" style="${STICKY_RULE_STYLE}${STICKY_FPTS_BG_STYLE}">FPTS</th>` : ''}
                 </tr>
               </thead>
               <tbody>
@@ -2200,6 +2585,20 @@
       state.leaderboardPos = pos;
       state.leaderboardSort = { col: 'fpts', dir: 'desc' };
       renderLiveStatsView();
+      scrollLeaderboardToTop();
+    }
+
+    // After switching positions while scrolled down: bring the top of the list back into view,
+    // just under the pinned site header + tabs bar, so the highest scorer is the first row you see
+    function scrollLeaderboardToTop() {
+      const card = document.getElementById('lbTableCard');
+      if (!card) return;
+      syncLeaderboardControlsHeight();
+      const hdr = document.querySelector('body > header');
+      const ctrl = document.getElementById('lbStickyControls');
+      const stackH = (hdr ? hdr.offsetHeight : 0) + (ctrl && getComputedStyle(ctrl).position === 'sticky' ? ctrl.offsetHeight : 0);
+      const target = Math.max(0, card.getBoundingClientRect().top + window.scrollY - stackH - 12);
+      if (window.scrollY > target) window.scrollTo({ top: target });   // only ever scrolls up, never down
     }
 
     function setLeaderboardSort(col) {
@@ -2631,7 +3030,7 @@
         : (state.isDemoMode ? 'DK Salaries (Demo)' : 'Add DK Salaries');
 
       const controlsHtml = `
-        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3">
+        <div id="lbStickyControls" class="lg:sticky z-30 bg-slate-900 border border-slate-800 rounded-2xl p-3.5 sm:p-4 flex flex-wrap items-center justify-between gap-3 shadow-lg shadow-black/20" style="top: var(--site-header-h, 0px);">
           <!-- Left: Position Filter Pills with Live Counts -->
           <div class="inline-flex flex-wrap items-center bg-slate-950 p-1 rounded-xl border border-slate-800 gap-0.5">
             ${posTabs.map(tab => {
@@ -2720,7 +3119,7 @@
 
       container.innerHTML = `
         ${controlsHtml}
-        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden shadow-xl shadow-black/30">
+        <div id="lbTableCard" class="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-clip shadow-xl shadow-black/30">
           <div class="px-4 py-3 bg-slate-950/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               <span class="text-xs font-extrabold uppercase tracking-wider text-white">
@@ -2732,7 +3131,7 @@
               Click any column header to sort • Click any row to inspect box score
             </span>
           </div>
-          <div class="overflow-x-auto">
+          <div class="float-table-wrap">
             ${tableHtml}
           </div>
         </div>
@@ -2769,7 +3168,7 @@
         fptsHeaderLabel,
         'fpts',
         'right',
-        'px-3 text-emerald-400 bg-emerald-500/5'
+        'px-3 text-emerald-400 th-tint-emerald'
       );
 
       const valueThHtml = showSalaryCols
@@ -2986,8 +3385,8 @@
 
       return `
         <table class="w-full border-collapse">
-          <thead>
-            <tr class="text-[10px] font-bold uppercase tracking-wider text-slate-400 bg-slate-950/90 border-b border-slate-800">
+          <thead class="sticky-thead sticky-thead-lb">
+            <tr class="text-[10px] font-bold uppercase tracking-wider text-slate-400">
               <th class="py-2.5 pl-3.5 pr-2 text-left w-10">#</th>
               ${renderSortTh('Player / DST', 'name', 'left')}
               ${renderSortTh('Matchup', 'matchup', 'left')}
@@ -4962,7 +5361,7 @@
         container.innerHTML = `
           ${kpiHtml}
           ${toolbarHtml}
-          <div class="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden shadow-xl shadow-black/30">
+          <div class="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-clip shadow-xl shadow-black/30">
             <div class="px-4 py-3 bg-slate-950/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
               <div class="flex items-center gap-2">
                 <span class="text-xs font-extrabold uppercase tracking-wider text-white">
@@ -4974,17 +5373,17 @@
                 Every team ranked on its own • Click a header or sort pill to re-rank • Click any row to open box score
               </span>
             </div>
-            <div class="overflow-x-auto">
+            <div class="float-table-wrap">
               <table class="w-full border-collapse">
-                <thead>
-                  <tr class="text-[10px] font-bold uppercase tracking-wider text-slate-400 bg-slate-950/90 border-b border-slate-800">
+                <thead class="sticky-thead">
+                  <tr class="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                     <th class="py-2.5 pl-4 pr-2 text-left">#</th>
                     ${teamTh('Team', 'name', 'px-3 text-left')}
                     <th class="py-2.5 px-3 text-left">Status / Time</th>
                     ${teamTh('Spread', 'spread', 'px-3 text-right')}
                     ${teamTh('Moneyline (Win %)', 'winPct', 'px-3 text-right')}
-                    ${teamTh('Total (O/U)', 'total', 'px-3 text-center', 'bg-slate-950/50 text-amber-300')}
-                    ${teamTh('Team Total', 'implied', 'pl-3 pr-4 text-right', 'bg-emerald-500/5 text-emerald-400')}
+                    ${teamTh('Total (O/U)', 'total', 'px-3 text-center', 'text-amber-300')}
+                    ${teamTh('Team Total', 'implied', 'pl-3 pr-4 text-right', 'th-tint-emerald text-emerald-400')}
                   </tr>
                 </thead>
                 <tbody>
@@ -5161,7 +5560,7 @@
       container.innerHTML = `
         ${kpiHtml}
         ${toolbarHtml}
-        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-hidden shadow-xl shadow-black/30">
+        <div class="bg-slate-900/90 border border-slate-800 rounded-2xl overflow-clip shadow-xl shadow-black/30">
           <div class="px-4 py-3 bg-slate-950/90 border-b border-slate-800 flex flex-wrap items-center justify-between gap-2">
             <div class="flex items-center gap-2">
               <span class="text-xs font-extrabold uppercase tracking-wider text-white">
@@ -5173,16 +5572,16 @@
               Implied team totals derived from spread &amp; O/U • Click any game row to open box score
             </span>
           </div>
-          <div class="overflow-x-auto">
+          <div class="float-table-wrap">
             <table class="w-full border-collapse">
-              <thead>
-                <tr class="text-[10px] font-bold uppercase tracking-wider text-slate-400 bg-slate-950/90 border-b border-slate-800">
+              <thead class="sticky-thead">
+                <tr class="text-[10px] font-bold uppercase tracking-wider text-slate-400">
                   <th class="py-2.5 pl-4 pr-3 text-left">Status / Time</th>
                   <th class="py-2.5 px-3 text-left">Matchup</th>
                   <th class="py-2.5 px-3 text-right">Spread</th>
                   <th class="py-2.5 px-3 text-right">Moneyline (Win %)</th>
-                  <th class="py-2.5 px-3 text-center bg-slate-950/50 text-amber-300">Total (O/U)</th>
-                  <th class="py-2.5 pl-3 pr-4 text-right bg-emerald-500/5 text-emerald-400">Implied Team Total</th>
+                  <th class="py-2.5 px-3 text-center text-amber-300">Total (O/U)</th>
+                  <th class="py-2.5 pl-3 pr-4 text-right th-tint-emerald text-emerald-400">Implied Team Total</th>
                 </tr>
               </thead>
               <tbody>
